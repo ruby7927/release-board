@@ -1666,8 +1666,15 @@ let mtWindows = [], mtTasks = [], mtVenue = HOME_VENUE, mtWeekBy = {}, mtEditing
 async function fetchAll(table, order, asc){
   const PAGE = 1000, out = [];
   for(let from = 0; ; from += PAGE){
+    // id 是第二排序鍵，不能省。seq 與 week_date 都有大量並列值
+    //（每一週都有自己的 seq 7，三個場地共用同一個 week_date），
+    // 排序鍵有並列時 Postgres 不保證並列之間的先後，而每一頁都是一次
+    // 獨立查詢，兩次排法不同就會有列在所有頁面裡都沒出現。
+    // 2026-11-30 曾因此漏掉 38 筆 seq=7 的任務。
     const {data, error} = await sb.from(table).select("*")
-      .order(order, {ascending: asc}).range(from, from + PAGE - 1);
+      .order(order, {ascending: asc})
+      .order("id", {ascending: true})
+      .range(from, from + PAGE - 1);
     if(error) throw error;
     out.push(...(data || []));
     if(!data || data.length < PAGE) return out;
