@@ -1032,10 +1032,14 @@ function applyAuthUI(){
 
 /* ---------- 讀取資料 ---------- */
 async function load(){
-  const {data, error} = await sb.from("release_notes").select("*").order("release_at",{ascending:false});
-  if(error){
+  // 走 fetchAll 才有分頁與對帳。直接 select("*") 在超過 1000 筆之後
+  // 會安靜地只給前 1000 筆，不會報錯。
+  let data;
+  try{
+    data = await fetchAll("release_notes", "release_at", false);
+  }catch(e){
     $("count").textContent = "";
-    $("list").innerHTML = `<div class="empty"><b>資料讀取失敗</b>${esc(error.message)}</div>`;
+    $("list").innerHTML = `<div class="empty"><b>資料讀取失敗</b>${esc(e.message)}</div>`;
     return;
   }
   rows = data || [];
@@ -1123,12 +1127,18 @@ function buildNav(){
 }
 
 /* ---------- 分頁內容 ---------- */
-let files = [], curSec = null, curSystem = null, editingFileId = null;
+let files = [], curSec = null, curSystem = null, editingFileId = null, fileErr = "";
 
 async function loadFiles(){
-  const {data, error} = await sb.from("manual_files").select("*").order("modified_at", {ascending:false});
-  if(error) console.warn("manual_files 讀取失敗：", error.message);
-  files = error ? [] : (data || []);
+  // 同 load()：要分頁與對帳，不能直接 select("*")
+  try{
+    files = await fetchAll("manual_files", "modified_at", false);
+    fileErr = "";
+  }catch(e){
+    files = [];
+    fileErr = e.message;
+    console.warn("manual_files 讀取失敗：", e.message);
+  }
   if(curSystem) renderDoc();
 }
 
@@ -1163,6 +1173,12 @@ function renderDoc(){
   // alias：分區改過名稱時，仍讀得到用舊名稱存的資料
   const names = [sec.title, ...(sec.alias || [])];
   const rows = files.filter(f => f.system === system && names.includes(f.section || "操作手冊"));
+  // 讀取失敗要說出來。以前是 console.warn，畫面只顯示「目前沒有檔案」，
+  // 看起來跟真的沒有檔案一模一樣。
+  if(fileErr){
+    $("mBody").innerHTML = `<div class="empty"><b>讀取失敗</b>${esc(fileErr)}</div>`;
+    return;
+  }
   if(!rows.length){
     const what = sec.kind === "link" ? "網址" : "檔案";
     $("mBody").innerHTML = `<div class="empty"><b>目前沒有${what}</b>${isAdmin() ? `按右上「＋ 新增${what}」加入第一筆。` : "管理者登入後即可新增。"}</div>`;
@@ -1663,22 +1679,43 @@ const ST_TXT = { done:"完成", pending:"待執行", na:"無更新項目" };
 let mtWindows = [], mtTasks = [], mtVenue = HOME_VENUE, mtWeekBy = {}, mtEditing = null, mtReady = false;
 
 /* PostgREST 單次最多回 1000 筆，資料超過就得分頁拿 */
+/* 一次把整張表讀完。PostgREST 單次最多給 1000 筆，超過就要自己分頁。
+
+   分頁漏列是這支程式踩過最難發現的坑：沒有錯誤訊息，畫面只是少幾行，
+   除了填的人自己覺得「我明明填過」，沒有任何跡象。2026-11-30 查出
+   38 筆 seq=7 的任務漏了三個多月。所以這裡有兩道保險。 */
 async function fetchAll(table, order, asc){
-  const PAGE = 1000, out = [];
-  for(let from = 0; ; from += PAGE){
-    // id 是第二排序鍵，不能省。seq 與 week_date 都有大量並列值
-    //（每一週都有自己的 seq 7，三個場地共用同一個 week_date），
-    // 排序鍵有並列時 Postgres 不保證並列之間的先後，而每一頁都是一次
-    // 獨立查詢，兩次排法不同就會有列在所有頁面裡都沒出現。
-    // 2026-11-30 曾因此漏掉 38 筆 seq=7 的任務。
-    const {data, error} = await sb.from(table).select("*")
-      .order(order, {ascending: asc})
-      .order("id", {ascending: true})
-      .range(from, from + PAGE - 1);
-    if(error) throw error;
-    out.push(...(data || []));
-    if(!data || data.length < PAGE) return out;
+  const PAGE = 1000;
+
+  async function once(){
+    const byId = new Map();
+    let total = null;
+    for(let from = 0; ; from += PAGE){
+      // 保險一：id 當第二排序鍵。seq 與 week_date 都有大量並列值
+      //（每一週都有自己的 seq 7，三個場地共用同一個 week_date），
+      // 排序鍵有並列時 Postgres 不保證並列之間的先後，而每一頁都是一次
+      // 獨立查詢，兩次排法不同就會有列在所有頁面裡都沒出現。
+      const {data, error, count} = await sb.from(table)
+        .select("*", {count: "exact"})
+        .order(order, {ascending: asc})
+        .order("id", {ascending: true})
+        .range(from, from + PAGE - 1);
+      if(error) throw error;
+      if(total === null) total = count;
+      (data || []).forEach(r => byId.set(r.id, r));   // 同一列讀到兩次也只留一份
+      if(!data || data.length < PAGE) break;
+    }
+    return {rows: [...byId.values()], total};
   }
+
+  // 保險二：跟資料庫的實際筆數對帳。對不上就是漏了列，寧可讓畫面報錯，
+  // 也不要安靜地少顯示幾行。先重讀一次排除「剛好有人同時新增」。
+  let r = await once();
+  if(r.total !== null && r.rows.length !== r.total) r = await once();
+  if(r.total !== null && r.rows.length !== r.total)
+    throw new Error(`${table} 讀取不完整：資料庫有 ${r.total} 筆，只讀到 ${r.rows.length} 筆。`
+                  + "請重新整理；若持續出現請告知系統管理者。");
+  return r.rows;
 }
 
 async function loadMaint(){
